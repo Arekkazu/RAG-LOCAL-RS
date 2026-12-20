@@ -4,7 +4,7 @@ Este repo es mi intento de construir un **RAG** (*Retrieval-Augmented Generation
 
 La idea es sencilla: tengo una carpeta con documentos en Markdown, quiero hacerle preguntas en lenguaje natural y que me responda usando lo que dicen esos documentos, indicando de qué archivo sacó cada cosa. Todo con modelos locales en [Ollama](https://ollama.com), sin mandar nada a internet.
 
-> Está en una etapa muy temprana: por ahora hay un diseño en papel y casi nada de código. Es un proyecto para aprender.
+> Está en una etapa muy temprana: ya parte los documentos en fragmentos y genera sus embeddings, pero todavía no guarda ni busca nada. Es un proyecto para aprender.
 
 ## ¿Qué es un RAG?
 
@@ -54,7 +54,7 @@ El diseño completo, con diagramas, está en [`arquitectura-rag.md`](arquitectur
 
 - **Rust**, con `tokio` y `reqwest` para hablar con Ollama.
 - **Ollama** con:
-  - `nomic-embed-text:v1.5` para los embeddings;
+  - `nomic-embed-text-v2-moe` para los embeddings (multilingüe, va mejor con español);
   - un modelo de chat pequeño (Qwen, Gemma o Llama) para las respuestas.
 - **SQLite** (`rusqlite`), con `sqlite-vec` para los vectores y FTS5 para la búsqueda por palabras. Todo queda en un solo archivo `.db`.
 - **clap** para la línea de comandos.
@@ -64,7 +64,7 @@ El diseño completo, con diagramas, está en [`arquitectura-rag.md`](arquitectur
 Necesitas Rust, un compilador de C (para SQLite) y Ollama corriendo:
 
 ```sh
-ollama pull nomic-embed-text:v1.5
+ollama pull nomic-embed-text-v2-moe
 ollama pull qwen2.5:7b    # o el modelo de chat que quieras
 ```
 
@@ -94,8 +94,8 @@ rag-local preguntar "¿Qué pasa si un usuario cancela un pedido ya enviado?"
 - [x] Diseño y diagramas
 - [x] Entorno de desarrollo (`shell.nix`)
 - [ ] Leer la carpeta y detectar cambios por hash
-- [ ] Partir los documentos en fragmentos
-- [ ] Generar embeddings con Ollama
+- [x] Partir los documentos en fragmentos
+- [x] Generar embeddings con Ollama
 - [ ] Guardar todo en SQLite
 - [ ] Búsqueda (vectores + palabras)
 - [ ] Armar el prompt y responder con fuentes
@@ -104,6 +104,6 @@ rag-local preguntar "¿Qué pasa si un usuario cancela un pedido ya enviado?"
 
 ## Cosas que ya sé que van a costar
 
-- `nomic-embed-text` funciona mejor en inglés; con documentos en español puede que tenga que probar otro modelo.
+- `nomic-embed-text` v1.5 funcionaba mejor en inglés; por eso uso la v2-moe, que es multilingüe. Falta comprobar qué tal va con mis documentos.
 - Un modelo local pequeño se equivoca más que uno grande en la nube.
 - Las imágenes de los documentos no se van a tener en cuenta, solo el texto.
