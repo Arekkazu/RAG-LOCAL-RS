@@ -1,4 +1,5 @@
 use chunk::chunk;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 pub struct Chunk {
@@ -6,9 +7,14 @@ pub struct Chunk {
     pub text: String,
 }
 
-pub fn chunk_md(file_path: &str, chunk_size: usize) -> std::io::Result<Vec<Chunk>> {
+/// Lee el archivo y devuelve su texto y el SHA-256 en hex, para saber si cambió antes de partirlo.
+pub fn read_md(file_path: &str) -> std::io::Result<(String, String)> {
     let text = std::fs::read_to_string(file_path)?;
-    Ok(chunk_text(&text, chunk_size))
+    let hash = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((text, hash))
 }
 
 pub fn chunk_text(text: &str, chunk_size: usize) -> Vec<Chunk> {
