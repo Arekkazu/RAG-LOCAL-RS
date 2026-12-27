@@ -1,21 +1,43 @@
 mod chunker;
 mod db;
 mod ollama;
+mod tui;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use ollama::ollamfn::{Message, ToolCall, ToolFunction};
 use tokio_postgres::Client;
 use walkdir::WalkDir;
 
 const MODEL_EMBEDDING: &str = "nomic-embed-text-v2-moe";
+const MODEL_CHAT: &str = "qwen3.5:2b-q4_K_M";
+const MAX_DISTANCE: f64 = 0.7;
+const SEARCH_ROUNDS: usize = 2;
+const USED_FRAGMENTS: &str = "(fragmentos ya usados en la respuesta)";
+const SYSTEM: &str = "Eres el asistente de rag-local: conversas en español como cualquier asistente y además puedes buscar en los documentos Markdown que el usuario guardó.
+Reglas:
+- Saludos, agradecimientos y charla: responde normal y breve, sin buscar.
+- Si preguntan qué sabes, qué información tienes o qué hay guardado: di qué documentos tienes, con la lista de Documentos guardados del final, y que también puedes responder temas generales.
+- Ante cualquier otra pregunta llama primero a buscar_documentos. Escribe la consulta con el tema completo, aunque la pregunta dependa de la conversación, como \"¿qué más?\".
+- Si la búsqueda trae fragmentos sobre el tema, responde solo con lo que dicen. Si la respuesta está repartida en varios fragmentos, júntala.
+- Si la búsqueda no trae nada sobre el tema, responde con lo que sabes, empezando con: No está en tus documentos, pero
+- Si la pregunta pide un dato, responde en una o dos oraciones. Si pide varios elementos, en una lista.
+Ejemplos:
+- \"hola\" → responde el saludo, sin buscar.
+- \"¿qué sabes?\" → lista los documentos guardados, sin buscar.
+- \"¿qué reglas tiene el pedido?\" → buscar_documentos(\"reglas del pedido\").
+- \"¿qué es un webhook?\" → buscar_documentos(\"qué es un webhook\"); si no hay nada: No está en tus documentos, pero un webhook es…";
 
 #[derive(Parser)]
-#[command(about = "RAG local sobre archivos Markdown")]
+#[command(about = "RAG local sobre archivos Markdown. Sin comando abre el chat")]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    #[arg(short, long, global = true, default_value = MODEL_CHAT, help = "Modelo de chat de Ollama")]
+    modelo: String,
 }
 
 #[derive(Subcommand)]
@@ -38,6 +60,12 @@ enum Command {
         #[arg(short, default_value_t = 5, value_parser = clap::value_parser!(i64).range(1..), help = "Cantidad de resultados")]
         k: i64,
     },
+    #[command(about = "Responde una pregunta con un modelo local usando lo guardado")]
+    Preguntar {
+        pregunta: String,
+        #[arg(short, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..), help = "Cantidad de fragmentos que lee el modelo")]
+        k: i64,
+    },
 }
 
 #[tokio::main]
@@ -52,14 +80,25 @@ async fn main() -> Result<()> {
     let http = reqwest::Client::new();
 
     match cli.command {
-        Command::Indexar { rutas } => index(&mut db, &http, &rutas).await,
-        Command::Listar => list(&db).await,
-        Command::Quitar { rutas } => remove(&db, &rutas).await,
-        Command::Buscar { pregunta, k } => search(&db, &http, pregunta, k).await,
+        None => tui::run(db, http, cli.modelo),
+        Some(Command::Indexar { rutas }) => {
+            index(&mut db, &http, &rutas, |line| println!("{line}")).await
+        }
+        Some(Command::Listar) => list(&db).await,
+        Some(Command::Quitar { rutas }) => remove(&db, &rutas).await,
+        Some(Command::Buscar { pregunta, k }) => search(&db, &http, &pregunta, k).await,
+        Some(Command::Preguntar { pregunta, k }) => {
+            ask(&db, &http, &pregunta, k, &cli.modelo).await
+        }
     }
 }
 
-async fn index(db: &mut Client, http: &reqwest::Client, paths: &[PathBuf]) -> Result<()> {
+async fn index(
+    db: &mut Client,
+    http: &reqwest::Client,
+    paths: &[PathBuf],
+    mut report: impl FnMut(String),
+) -> Result<()> {
     let mut files = Vec::new();
     for path in paths {
         let path = path
@@ -74,16 +113,17 @@ async fn index(db: &mut Client, http: &reqwest::Client, paths: &[PathBuf]) -> Re
     let mut failed = 0;
     for file in &files {
         let path = file.to_string_lossy();
+        let name = short_path(&path);
         let (text, hash) = match chunker::functions::read_md(&path) {
             Ok(read) => read,
             Err(e) => {
-                eprintln!("error       {path}: {e}");
+                report(format!("error       {name}: {e}"));
                 failed += 1;
                 continue;
             }
         };
         if db::document_hash(db, &path).await?.as_deref() == Some(hash.as_str()) {
-            println!("sin cambios {path}");
+            report(format!("sin cambios {name}"));
             continue;
         }
 
@@ -92,11 +132,11 @@ async fn index(db: &mut Client, http: &reqwest::Client, paths: &[PathBuf]) -> Re
             .iter()
             .map(|c| format!("{}\n{}", c.headings, c.text))
             .collect();
-        let embeddings = ollama::ollamfn::embedding_sending(http, texts, MODEL_EMBEDDING)
+        let embeddings = ollama::ollamfn::embedding_sending(http, texts, MODEL_EMBEDDING, true)
             .await
-            .with_context(|| format!("Ollama no generó los embeddings de {path}"))?;
+            .with_context(|| format!("Ollama no generó los embeddings de {name}"))?;
         db::save_document(db, &path, &hash, &chunks, embeddings).await?;
-        println!("guardado    {path} ({} fragmentos)", chunks.len());
+        report(format!("guardado    {name} ({} fragmentos)", chunks.len()));
     }
 
     if failed > 0 {
@@ -111,7 +151,7 @@ async fn list(db: &Client) -> Result<()> {
         println!("no hay archivos guardados");
     }
     for (path, chunks) in documents {
-        println!("{chunks:>5}  {path}");
+        println!("{chunks:>5}  {}", short_path(&path));
     }
     Ok(())
 }
@@ -121,28 +161,193 @@ async fn remove(db: &Client, paths: &[PathBuf]) -> Result<()> {
         let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
         let path = path.to_string_lossy();
         let removed = db::remove_documents(db, path.trim_end_matches('/')).await?;
-        println!("{removed} archivo(s) quitados de {path}");
+        println!("{removed} archivo(s) quitados de {}", short_path(&path));
     }
     Ok(())
 }
 
-async fn search(db: &Client, http: &reqwest::Client, question: String, k: i64) -> Result<()> {
-    let query = ollama::ollamfn::embedding_sending(http, vec![question], MODEL_EMBEDDING)
-        .await
-        .context("Ollama no generó el embedding de la pregunta")?
-        .pop()
-        .context("Ollama no devolvió ningún embedding")?;
-    for hit in db::search(db, query, k).await? {
+async fn find(db: &Client, http: &reqwest::Client, question: &str, k: i64) -> Result<Vec<db::Hit>> {
+    let query = ollama::ollamfn::embedding_sending(
+        http,
+        vec![question.to_string()],
+        MODEL_EMBEDDING,
+        false,
+    )
+    .await
+    .context("Ollama no generó el embedding de la pregunta")?
+    .pop()
+    .context("Ollama no devolvió ningún embedding")?;
+    Ok(db::search(db, query, k).await?)
+}
+
+async fn search(db: &Client, http: &reqwest::Client, question: &str, k: i64) -> Result<()> {
+    for hit in find(db, http, question, k).await? {
         let preview: String = hit.text.chars().take(80).collect();
         println!(
-            "{:.3}  {}#{}\n       {}",
+            "{:.3}  {}\n       {}",
             hit.distance,
-            hit.path,
-            hit.headings,
+            source(&hit),
             preview.replace('\n', " ")
         );
     }
     Ok(())
+}
+
+async fn ask(
+    db: &Client,
+    http: &reqwest::Client,
+    question: &str,
+    k: i64,
+    model: &str,
+) -> Result<()> {
+    let mut history = vec![Message::new("user", question)];
+    let searched = |query: &str| println!("(buscando: {query})");
+    let hits = answer(db, http, &mut history, k, model, searched, |text| {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    })
+    .await?;
+    println!();
+    if !hits.is_empty() {
+        println!("\n{}", sources(&hits));
+    }
+    Ok(())
+}
+
+async fn answer(
+    db: &Client,
+    http: &reqwest::Client,
+    history: &mut Vec<Message>,
+    k: i64,
+    model: &str,
+    mut on_search: impl FnMut(&str),
+    mut on_text: impl FnMut(&str),
+) -> Result<Vec<db::Hit>> {
+    let saved: Vec<String> = db::list_documents(db)
+        .await?
+        .into_iter()
+        .map(|(path, _)| format!("- {}", short_path(&path)))
+        .collect();
+    let saved = if saved.is_empty() {
+        "- ninguno".to_string()
+    } else {
+        saved.join("\n")
+    };
+    let mut messages = vec![Message::new(
+        "system",
+        format!("{SYSTEM}\nDocumentos guardados:\n{saved}"),
+    )];
+    messages.extend(history.iter().cloned());
+    let start = messages.len();
+    let mut hits = Vec::new();
+
+    let question = history.last().map(|m| m.content.clone()).unwrap_or_default();
+    let mut reply = Message::new("assistant", "");
+    reply.tool_calls.push(ToolCall {
+        function: ToolFunction {
+            name: "buscar_documentos".to_string(),
+            arguments: serde_json::json!({ "consulta": question }),
+        },
+    });
+
+    let mut round = 0;
+    let text = loop {
+        let calls = reply.tool_calls.clone();
+        messages.push(reply);
+        for call in calls {
+            let query = call.function.arguments["consulta"]
+                .as_str()
+                .unwrap_or_default();
+            on_search(query);
+            let mut found = find(db, http, query, k).await?;
+            found.retain(|hit| hit.distance <= MAX_DISTANCE);
+            messages.push(Message::new("tool", fragments(&found, hits.len())));
+            hits.extend(found);
+        }
+        if hits.is_empty() && round == 0 {
+            messages.truncate(start);
+        }
+
+        let tools = if round < SEARCH_ROUNDS {
+            search_tool()
+        } else {
+            serde_json::json!([])
+        };
+        reply = ollama::ollamfn::chat_sending(http, model, &messages, &tools, &mut on_text)
+            .await
+            .with_context(|| format!("el modelo {model} no respondió"))?;
+        if reply.tool_calls.is_empty() || round == SEARCH_ROUNDS {
+            break reply.content;
+        }
+        round += 1;
+    };
+
+    for message in &mut messages[start..] {
+        if message.role == "tool" {
+            message.content = USED_FRAGMENTS.to_string();
+        }
+    }
+    history.extend(messages.drain(start..));
+    history.push(Message::new("assistant", text));
+    Ok(hits)
+}
+
+fn search_tool() -> serde_json::Value {
+    serde_json::json!([{
+        "type": "function",
+        "function": {
+            "name": "buscar_documentos",
+            "description": "Busca en los documentos guardados los fragmentos más parecidos a la consulta.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "consulta": {
+                        "type": "string",
+                        "description": "Qué buscar, con el tema completo.",
+                    },
+                },
+                "required": ["consulta"],
+            },
+        },
+    }])
+}
+
+fn sources(hits: &[db::Hit]) -> String {
+    let mut files: Vec<String> = Vec::new();
+    for hit in hits {
+        let file = short_path(&hit.path);
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    format!("Fuentes:\n  {}", files.join("\n  "))
+}
+
+fn fragments(hits: &[db::Hit], first: usize) -> String {
+    if hits.is_empty() {
+        return "Sin resultados.".to_string();
+    }
+    let fragments: Vec<String> = hits
+        .iter()
+        .enumerate()
+        .map(|(n, hit)| format!("[{}] {}\n{}", first + n + 1, source(hit), hit.text))
+        .collect();
+    fragments.join("\n\n")
+}
+
+fn source(hit: &db::Hit) -> String {
+    format!("{}#{}", short_path(&hit.path), hit.headings)
+}
+
+fn short_path(path: &str) -> String {
+    let path = Path::new(path);
+    std::env::current_dir()
+        .ok()
+        .and_then(|dir| path.strip_prefix(dir).ok())
+        .filter(|short| !short.as_os_str().is_empty())
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 fn md_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -186,5 +391,29 @@ mod tests {
 
         assert_eq!(carpeta, [dir.join("a.md"), dir.join("sub/b.MD")]);
         assert_eq!(archivo, [dir.join("nota.txt")]);
+    }
+
+    #[test]
+    fn numera_los_fragmentos_y_acorta_la_ruta() {
+        let hit = |path: String, text: &str| db::Hit {
+            path,
+            headings: "Doc / A".into(),
+            text: text.into(),
+            distance: 0.1,
+        };
+        let local = std::env::current_dir().unwrap().join("docs/a.md");
+        let hits = [
+            hit(local.to_string_lossy().into_owned(), "uno"),
+            hit("/otra/b.md".into(), "dos"),
+            hit(local.to_string_lossy().into_owned(), "tres"),
+        ];
+
+        assert_eq!(
+            fragments(&hits[..2], 0),
+            "[1] docs/a.md#Doc / A\nuno\n\n[2] /otra/b.md#Doc / A\ndos"
+        );
+        assert!(fragments(&hits[1..], 2).starts_with("[3] /otra/b.md"));
+        assert_eq!(fragments(&[], 0), "Sin resultados.");
+        assert_eq!(sources(&hits), "Fuentes:\n  docs/a.md\n  /otra/b.md");
     }
 }
